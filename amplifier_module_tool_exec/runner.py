@@ -437,8 +437,10 @@ class ProgrammaticTool:
             async with asyncio.timeout(limits.timeout_seconds):
                 if callable(getattr(lease, "wait_cancelled", None)):
                     cancellation = asyncio.create_task(lease.wait_cancelled())
+                # Isolated mode ignores the parent's bytecode environment policy.
                 process = await asyncio.create_subprocess_exec(
                     sys.executable,
+                    "-B",
                     "-I",
                     str(Path(__file__).with_name("_worker.py")),
                     stdin=asyncio.subprocess.PIPE,

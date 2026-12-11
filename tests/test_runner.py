@@ -1,5 +1,7 @@
 import asyncio
+import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -99,6 +101,46 @@ async def test_selective_output_and_parent_child_attribution():
     assert receipt["source"]["request_id"] == "1"
     assert "noise" not in str(result.output)
     assert lease.closed
+
+
+async def test_worker_imports_do_not_write_bytecode(monkeypatch, tmp_path):
+    from amplifier_module_tool_exec import runner
+
+    cache = tmp_path / "bytecode"
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv("SYNTHETIC_PRIVATE_API_KEY", "must-not-cross")
+    original = asyncio.create_subprocess_exec
+    launches = []
+
+    async def observe(*args, **kwargs):
+        # Keep even a regressed child from writing into the shared interpreter.
+        # -X works with -I; environment flags and the parent's -B do not carry over.
+        process = await original(
+            args[0], "-X", f"pycache_prefix={cache}", *args[1:], **kwargs
+        )
+        launches.append((args, kwargs, process))
+        return process
+
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", observe)
+    instance, lease = tool()
+    result = await instance.execute(
+        {"code": "const r=await tools.read({value:42}); text(r.output.value);"}
+    )
+    assert result.success
+    assert result.output["output"] == ["42"]
+    assert lease.calls == [("read", {"value": 42})]
+    assert lease.closed
+    assert len(launches) == 1
+    args, kwargs, process = launches[0]
+    assert process.returncode is not None
+    assert not list(cache.rglob("*.pyc")), "Worker imports wrote bytecode"
+    assert args == (
+        sys.executable,
+        "-B",
+        "-I",
+        str(Path(runner.__file__).with_name("_worker.py")),
+    )
+    assert kwargs["env"] == {"LANG": "C.UTF-8"}
 
 
 async def test_fresh_context_and_no_node_filesystem_network_or_environment():
@@ -396,7 +438,7 @@ async def test_hostile_worker_frames_cannot_bypass_parent_policy(
     original = asyncio.create_subprocess_exec
 
     async def replacement(*args, **kwargs):
-        return await original(args[0], "-I", str(worker), **kwargs)
+        return await original(*args[:-1], str(worker), **kwargs)
 
     monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", replacement)
     instance, lease = tool({"max_output_bytes": 50})
